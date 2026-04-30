@@ -20,6 +20,12 @@ interface UseChatOptions {
    * runs in memory only.
    */
   persistKey?: string | null
+  /**
+   * Called when a managed-key flow's `done` event surfaces a fresh credit
+   * balance. The auth-state hook uses this to update the in-app counter
+   * without an extra round-trip to Supabase.
+   */
+  onCreditsUpdate?: (remaining: number) => void
 }
 
 /**
@@ -100,6 +106,11 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
     options.system === null
       ? undefined
       : (options.system ?? DEFAULT_SYSTEM_PROMPT)
+
+  // Pull through to streamOne — capture in a ref so a reference change
+  // to the callback doesn't recreate `send`.
+  const onCreditsUpdateRef = useRef(options.onCreditsUpdate)
+  onCreditsUpdateRef.current = options.onCreditsUpdate
 
   // localStorage key — `null` opts out entirely.
   const persistKey =
@@ -285,6 +296,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
               getHistory: () => messagesRef.current,
               updateMessage,
               setError,
+              onCreditsUpdate: (n) => onCreditsUpdateRef.current?.(n),
             })
           }
         } else {
@@ -303,6 +315,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
                 getHistory: () => messagesRef.current,
                 updateMessage,
                 setError,
+                onCreditsUpdate: (n) => onCreditsUpdateRef.current?.(n),
               }),
             ),
           )
@@ -379,6 +392,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
           getHistory: () => messagesRef.current,
           updateMessage,
           setError,
+          onCreditsUpdate: (n) => onCreditsUpdateRef.current?.(n),
         })
       } finally {
         setIsStreaming(false)
@@ -425,6 +439,7 @@ interface StreamOneArgs {
   getHistory: () => Message[]
   updateMessage: (id: string, updater: (msg: Message) => Message) => void
   setError: (e: ChatTurnError) => void
+  onCreditsUpdate?: (remaining: number) => void
 }
 
 async function streamOne({
@@ -437,6 +452,7 @@ async function streamOne({
   getHistory,
   updateMessage,
   setError,
+  onCreditsUpdate,
 }: StreamOneArgs): Promise<void> {
   const apiKey = getApiKey(providerId)
   if (!apiKey) {
@@ -533,6 +549,9 @@ async function streamOne({
             status: 'complete',
             ...(usage ? { usage } : {}),
           }))
+          if (typeof event.credits_remaining === 'number') {
+            onCreditsUpdate?.(event.credits_remaining)
+          }
         }
       }
     }
@@ -579,6 +598,8 @@ type StreamEvent =
       type: 'done'
       stopReason: string | null
       usage: { input_tokens: number; output_tokens: number } | null
+      credits_charged?: number
+      credits_remaining?: number | null
     }
   | { type: 'error'; message: string; status?: number }
 

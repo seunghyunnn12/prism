@@ -27,6 +27,7 @@ import {
 } from '@/lib/export'
 import { useChat } from '@/hooks/use-chat'
 import { useConversations } from '@/hooks/use-conversations'
+import { useAuthState } from '@/hooks/use-auth-state'
 
 export default function Page() {
   const [mode, setMode] = useState<Mode>('solo')
@@ -53,10 +54,12 @@ export default function Page() {
   // Multi-conversation: useConversations owns metadata (id, title), useChat
   // owns the messages of the active one. The persistKey ties them together.
   const conversations = useConversations()
+  const auth = useAuthState()
   const chat = useChat({
     persistKey: conversations.activeId
       ? messagesKeyFor(conversations.activeId)
       : null,
+    onCreditsUpdate: auth.setCredits,
   })
 
   const isSolo = mode === 'solo'
@@ -222,6 +225,7 @@ export default function Page() {
           onSwitchConversation={conversations.switchTo}
           onRemoveConversation={handleRemoveConversation}
           onRenameConversation={conversations.rename}
+          auth={{ available: auth.available, user: auth.user, plan: auth.plan }}
         />
       </div>
 
@@ -240,6 +244,7 @@ export default function Page() {
             onSwitchConversation={handleSwitchConversation}
             onRemoveConversation={handleRemoveConversation}
             onRenameConversation={conversations.rename}
+            auth={{ available: auth.available, user: auth.user, plan: auth.plan }}
           />
         </SheetContent>
       </Sheet>
@@ -266,13 +271,39 @@ export default function Page() {
 
       {/* Right sidebar — fixed at lg+, drawer below lg */}
       <div className="hidden lg:flex">
-        <RightSidebar messages={chat.messages} isStreaming={chat.isStreaming} />
+        <RightSidebar
+          messages={chat.messages}
+          isStreaming={chat.isStreaming}
+          credits={
+            auth.user
+              ? {
+                  plan: auth.plan,
+                  credits: auth.credits,
+                  monthlyGrant: auth.monthlyGrant,
+                  resetsAt: auth.resetsAt,
+                }
+              : undefined
+          }
+        />
       </div>
 
       <Sheet open={rightDrawerOpen} onOpenChange={setRightDrawerOpen}>
         <SheetContent side="right" className="w-[320px] max-w-[90vw] p-0">
           <SheetTitle className="sr-only">Usage</SheetTitle>
-          <RightSidebar messages={chat.messages} isStreaming={chat.isStreaming} />
+          <RightSidebar
+          messages={chat.messages}
+          isStreaming={chat.isStreaming}
+          credits={
+            auth.user
+              ? {
+                  plan: auth.plan,
+                  credits: auth.credits,
+                  monthlyGrant: auth.monthlyGrant,
+                  resetsAt: auth.resetsAt,
+                }
+              : undefined
+          }
+        />
         </SheetContent>
       </Sheet>
 

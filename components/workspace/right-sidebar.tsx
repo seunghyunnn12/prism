@@ -18,6 +18,14 @@ import { cn } from '@/lib/utils'
 interface RightSidebarProps {
   messages: Message[]
   isStreaming: boolean
+  /** Optional credit summary from useAuthState. Shown above active.ais
+   *  whenever the user is signed in, regardless of plan. */
+  credits?: {
+    plan: 'free' | 'pro' | 'team'
+    credits: number
+    monthlyGrant: number
+    resetsAt: string | null
+  }
 }
 
 interface ProviderUsage {
@@ -29,7 +37,11 @@ interface ProviderUsage {
   active: boolean
 }
 
-export function RightSidebar({ messages, isStreaming }: RightSidebarProps) {
+export function RightSidebar({
+  messages,
+  isStreaming,
+  credits,
+}: RightSidebarProps) {
   const usageByProvider = useMemo(() => aggregate(messages), [messages])
   const totalCost = useMemo(
     () => usageByProvider.reduce((s, p) => s + p.cost, 0),
@@ -43,6 +55,8 @@ export function RightSidebar({ messages, isStreaming }: RightSidebarProps) {
 
   return (
     <aside className="flex h-full w-full shrink-0 flex-col border-l border-border bg-sidebar lg:w-[300px]">
+      {credits && <CreditsBlock credits={credits} />}
+
       {/* Active AIs */}
       <div className="border-b border-border p-4">
         <div className="mb-3 flex items-center justify-between">
@@ -105,6 +119,72 @@ export function RightSidebar({ messages, isStreaming }: RightSidebarProps) {
         <ApiKeyStatusSection />
       </div>
     </aside>
+  )
+}
+
+function CreditsBlock({
+  credits,
+}: {
+  credits: NonNullable<RightSidebarProps['credits']>
+}) {
+  const pct =
+    credits.monthlyGrant > 0
+      ? Math.max(
+          0,
+          Math.min(100, Math.round((credits.credits / credits.monthlyGrant) * 100)),
+        )
+      : 0
+  const resetsLabel = credits.resetsAt
+    ? new Date(credits.resetsAt).toLocaleDateString('ko-KR', {
+        month: 'short',
+        day: 'numeric',
+      })
+    : null
+  const planColor =
+    credits.plan === 'pro' || credits.plan === 'team'
+      ? 'var(--chart-1)'
+      : 'var(--muted-foreground)'
+  return (
+    <div className="border-b border-border p-4">
+      <div className="mb-2 flex items-center justify-between">
+        <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
+          credits
+        </span>
+        <span
+          className="font-mono text-[10px] uppercase tracking-[0.08em]"
+          style={{ color: planColor }}
+        >
+          {credits.plan}
+        </span>
+      </div>
+      <div className="flex items-baseline gap-1">
+        <span className="font-mono text-[26px] font-medium leading-none tracking-tight text-foreground">
+          {credits.credits.toLocaleString('en-US')}
+        </span>
+        <span className="font-mono text-[11px] text-muted-foreground">
+          / {credits.monthlyGrant.toLocaleString('en-US')}
+        </span>
+      </div>
+      <div className="relative mt-2 h-[3px] overflow-hidden bg-secondary">
+        <div
+          className="h-full transition-[width] duration-300 ease-out"
+          style={{ width: `${pct}%`, background: 'var(--foreground)' }}
+        />
+      </div>
+      {resetsLabel && (
+        <div className="mt-2 font-mono text-[10px] text-muted-foreground/80">
+          다음 충전 · {resetsLabel}
+        </div>
+      )}
+      {credits.plan === 'free' && (
+        <a
+          href="/pricing"
+          className="mt-2 block rounded-sm border border-border bg-card/40 px-2 py-1 text-center font-mono text-[10.5px] uppercase tracking-[0.08em] text-foreground transition-colors hover:bg-secondary"
+        >
+          pro로 업그레이드
+        </a>
+      )}
+    </div>
   )
 }
 

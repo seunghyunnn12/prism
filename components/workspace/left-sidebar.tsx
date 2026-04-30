@@ -1,11 +1,15 @@
 'use client'
 
+import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 import {
   GitBranch,
+  LogIn,
+  LogOut,
   MessageSquare,
   Plus,
   Settings,
+  Sparkles,
   Swords,
   Trash2,
   Workflow,
@@ -14,6 +18,13 @@ import {
 import { type Mode } from '@/lib/ai-providers'
 import { type Conversation } from '@/lib/conversations'
 import { cn } from '@/lib/utils'
+import { signOutAction } from '@/app/(auth)/actions'
+
+export interface AuthSummary {
+  available: boolean
+  user: { id: string; email: string | null } | null
+  plan: 'free' | 'pro' | 'team'
+}
 
 interface LeftSidebarProps {
   mode: Mode
@@ -29,6 +40,7 @@ interface LeftSidebarProps {
   onSwitchConversation: (id: string) => void
   onRemoveConversation: (id: string) => void
   onRenameConversation: (id: string, nextTitle: string) => void
+  auth: AuthSummary
 }
 
 const modes: { id: Mode; label: string; description: string; icon: typeof MessageSquare }[] = [
@@ -50,6 +62,7 @@ export function LeftSidebar({
   onSwitchConversation,
   onRemoveConversation,
   onRenameConversation,
+  auth,
 }: LeftSidebarProps) {
   return (
     <aside className="flex h-full w-full shrink-0 flex-col border-r border-border bg-sidebar md:w-[260px]">
@@ -185,19 +198,92 @@ export function LeftSidebar({
         >
           <Trash2 className="h-4 w-4" />
         </button>
-        <button className="ml-auto flex min-w-0 items-center gap-2 rounded-sm px-2 py-1.5 text-left transition-colors hover:bg-sidebar-accent">
-          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] border border-border bg-card font-mono text-[10px] text-foreground">
-            ak
-          </div>
-          <div className="flex min-w-0 flex-col leading-tight">
-            <span className="truncate text-[12px] font-medium text-foreground">Alex Kim</span>
-            <span className="truncate font-mono text-[10px] text-muted-foreground">
-              byok · 로컬 저장
-            </span>
-          </div>
-        </button>
+        <AuthFooter auth={auth} />
       </div>
     </aside>
+  )
+}
+
+function AuthFooter({ auth }: { auth: AuthSummary }) {
+  // Auth disabled (no Supabase env) — show a neutral placeholder so the
+  // footer doesn't shift around between modes.
+  if (!auth.available) {
+    return (
+      <div className="ml-auto flex min-w-0 items-center gap-2 rounded-sm px-2 py-1.5">
+        <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] border border-border bg-card font-mono text-[10px] text-foreground">
+          ?
+        </div>
+        <div className="flex min-w-0 flex-col leading-tight">
+          <span className="truncate text-[12px] font-medium text-foreground">guest</span>
+          <span className="truncate font-mono text-[10px] text-muted-foreground">
+            byok · 로컬 저장
+          </span>
+        </div>
+      </div>
+    )
+  }
+
+  if (!auth.user) {
+    return (
+      <Link
+        href="/login"
+        className="ml-auto flex min-w-0 items-center gap-2 rounded-sm border border-border bg-card/40 px-2 py-1.5 text-left transition-colors hover:bg-sidebar-accent"
+      >
+        <LogIn className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-foreground">
+          로그인
+        </span>
+      </Link>
+    )
+  }
+
+  // Signed in
+  const initials = (auth.user.email ?? '?').slice(0, 2).toLowerCase()
+  return (
+    <div className="ml-auto flex min-w-0 items-center gap-1">
+      <div className="flex min-w-0 items-center gap-2 rounded-sm px-2 py-1.5">
+        <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] border border-border bg-card font-mono text-[10px] text-foreground">
+          {initials}
+        </div>
+        <div className="flex min-w-0 flex-col leading-tight">
+          <span className="truncate text-[11.5px] font-medium text-foreground">
+            {auth.user.email ?? 'user'}
+          </span>
+          <span
+            className="truncate font-mono text-[10px] uppercase tracking-[0.08em]"
+            style={
+              auth.plan === 'pro' || auth.plan === 'team'
+                ? { color: 'var(--chart-1)' }
+                : { color: 'var(--muted-foreground)' }
+            }
+          >
+            {auth.plan === 'free' ? (
+              <>
+                free ·{' '}
+                <Link
+                  href="/pricing"
+                  className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-foreground"
+                >
+                  <Sparkles className="h-2.5 w-2.5" /> pro
+                </Link>
+              </>
+            ) : (
+              auth.plan
+            )}
+          </span>
+        </div>
+      </div>
+      <form action={signOutAction}>
+        <button
+          type="submit"
+          aria-label="Sign out"
+          title="로그아웃"
+          className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+        >
+          <LogOut className="h-3.5 w-3.5" />
+        </button>
+      </form>
+    </div>
   )
 }
 

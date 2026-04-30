@@ -3,23 +3,34 @@ import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
 import { GoogleGenAI } from '@google/genai'
 import { z } from 'zod'
+import { resolveChatContext, type ChatContext } from '@/lib/supabase/auth-context'
+import { createSupabaseAdmin, createSupabaseServer } from '@/lib/supabase/server'
+import { creditsFor, estimateMaxCreditsForTurn } from '@/lib/credits'
+import { costFor, PROVIDER_DEFAULT_MODEL } from '@/lib/pricing'
 
 /**
  * Multi-provider chat proxy.
  *
+ * Two execution modes:
+ *
+ *  1. **Guest / BYOK** — request body carries an `apiKey`. We forward to the
+ *     upstream provider with that key. Same as Phase 1.
+ *  2. **Authenticated + paid** — request comes from a logged-in user with an
+ *     active paid plan. We ignore any client-supplied apiKey and use the
+ *     server-managed master key from env. Credits are debited atomically via
+ *     the `consume_credits` RPC, and a row is appended to `usage_logs`.
+ *
+ * Free-plan users are also "authenticated" but get the same monthly credit
+ * pool granted at signup. They run through the managed-key path too.
+ *
  * Wire format (request → server):
- *   { providerId: 'claude' | 'chatgpt' | 'gemini',
- *     apiKey: string,
- *     messages: [{ role: 'user' | 'assistant', content: string }] }
+ *   { providerId, apiKey?, messages, system? }
+ *   - apiKey is required for guests, ignored for paid users.
  *
  * Wire format (server → client, NDJSON):
- *   one event per line, in order:
- *     { type: 'delta',  text: string } * N
- *     { type: 'done',   stopReason, usage }   ← exactly one
- *     { type: 'error',  message, status? }   ← in place of done on failure
- *
- * The user's API key never leaves their device except in this single request.
- * We do not log it, store it, or echo it in any response.
+ *     { type: 'delta',  text } * N
+ *     { type: 'done',   stopReason, usage }
+ *     { type: 'error',  message, status? }     ← in place of done on failure
  */
 
 export const runtime = 'nodejs'
@@ -36,7 +47,8 @@ type WireMessage = z.infer<typeof MessageSchema>
 
 const ChatRequestSchema = z.object({
   providerId: z.enum(PROVIDER_IDS),
-  apiKey: z.string().min(1, 'API key is required'),
+  /** Optional — guests must supply, paid users have it ignored. */
+  apiKey: z.string().min(1).optional(),
   messages: z.array(MessageSchema).min(1, 'messages must contain at least one entry'),
   /**
    * Optional system instruction. Each provider receives it in its native
@@ -52,6 +64,9 @@ type StreamEvent =
       type: 'done'
       stopReason: string | null
       usage: { input_tokens: number; output_tokens: number } | null
+      /** Set on managed-key flows. */
+      credits_charged?: number
+      credits_remaining?: number | null
     }
   | { type: 'error'; message: string; status?: number }
 
@@ -84,7 +99,36 @@ export async function POST(req: NextRequest): Promise<Response> {
     )
   }
 
-  const { providerId, apiKey, messages, system } = parsed.data
+  const { providerId, apiKey: byokKey, messages, system } = parsed.data
+
+  // Decide which key to use. Authenticated users with an active subscription
+  // (free or paid) draw from the server's managed key + credit pool; guests
+  // must supply their own key.
+  const ctx = await resolveChatContext()
+  const resolved = resolveKey(providerId, byokKey, ctx)
+  if ('error' in resolved) {
+    return Response.json(resolved.error, { status: resolved.status })
+  }
+  const { apiKey, source } = resolved
+
+  // For managed-key flows, pre-flight-check credits before opening the stream.
+  // We use a generous estimate (8k output) — the real debit at the end of
+  // the stream uses actual usage.
+  if (source === 'managed' && ctx.kind === 'authenticated') {
+    const inputApprox = estimateInputTokens(messages, system)
+    const reservedNeed = estimateMaxCreditsForTurn(providerId, inputApprox, 8000)
+    if (ctx.credits < reservedNeed) {
+      return Response.json(
+        {
+          error: 'insufficient_credits',
+          message: `크레딧이 부족합니다. 현재 ${ctx.credits} · 예상 필요 ${reservedNeed}`,
+          credits: ctx.credits,
+          estimatedRequired: reservedNeed,
+        },
+        { status: 402 },
+      )
+    }
+  }
 
   const encoder = new TextEncoder()
   const stream = new ReadableStream<Uint8Array>({
@@ -96,7 +140,30 @@ export async function POST(req: NextRequest): Promise<Response> {
       try {
         const onDelta = (text: string) => send({ type: 'delta', text })
         const done = await dispatch(providerId, { apiKey, messages, system, onDelta })
-        send({ type: 'done', ...done })
+
+        // Debit credits + log usage AFTER a successful completion. Failed
+        // streams shouldn't burn the user's balance.
+        if (
+          source === 'managed' &&
+          ctx.kind === 'authenticated' &&
+          done.usage
+        ) {
+          const charged = await debitAndLog({
+            ctx,
+            providerId,
+            usage: done.usage,
+          })
+          // Surface the debit in the `done` event so the client can update
+          // the credit display without an extra round-trip.
+          send({
+            type: 'done',
+            ...done,
+            credits_charged: charged.credits,
+            credits_remaining: charged.remaining,
+          } as StreamEvent)
+        } else {
+          send({ type: 'done', ...done })
+        }
       } catch (error) {
         send(toStreamError(error))
       } finally {
@@ -123,6 +190,127 @@ function dispatch(providerId: ProviderId, args: ProviderArgs): Promise<DoneInfo>
     case 'gemini':
       return streamGemini(args)
   }
+}
+
+// ---------- key resolution + credit accounting ----------
+
+const PROVIDER_ENV_VARS: Record<ProviderId, string> = {
+  claude: 'ANTHROPIC_API_KEY',
+  chatgpt: 'OPENAI_API_KEY',
+  gemini: 'GOOGLE_GENAI_API_KEY',
+}
+
+type KeyResolution =
+  | { apiKey: string; source: 'byok' | 'managed' }
+  | {
+      error: { error: string; message: string }
+      status: number
+    }
+
+/**
+ * Pick the key to forward to the upstream provider.
+ *
+ * Authenticated users (free or paid) use the server's master key — the
+ * client-supplied apiKey is intentionally ignored even if present, so a
+ * paid user can't accidentally exhaust their personal Anthropic quota.
+ *
+ * Guests must supply a BYOK key. If they don't, we 401 — there's no
+ * pure-anon path that bills Prism's master key.
+ */
+function resolveKey(
+  providerId: ProviderId,
+  byokKey: string | undefined,
+  ctx: ChatContext,
+): KeyResolution {
+  if (ctx.kind === 'authenticated') {
+    const envName = PROVIDER_ENV_VARS[providerId]
+    const managed = process.env[envName]
+    if (!managed) {
+      // Server is mis-configured — this is a 500, not a 402, because the
+      // user did everything right.
+      return {
+        error: {
+          error: 'managed_key_unavailable',
+          message: `Server is missing ${envName}. The administrator must configure it.`,
+        },
+        status: 500,
+      }
+    }
+    return { apiKey: managed, source: 'managed' }
+  }
+
+  // Guest path
+  if (!byokKey) {
+    return {
+      error: {
+        error: 'unauthenticated',
+        message: 'API key is required when not signed in.',
+      },
+      status: 401,
+    }
+  }
+  return { apiKey: byokKey, source: 'byok' }
+}
+
+/**
+ * Rough input-token estimate for pre-flight credit checks. We use 4 chars
+ * per token as an order-of-magnitude approximation that works for both
+ * Korean and English. The real billing call after streaming uses the
+ * provider's reported `input_tokens`.
+ */
+function estimateInputTokens(messages: WireMessage[], system?: string): number {
+  let chars = (system?.length ?? 0)
+  for (const m of messages) chars += m.content.length
+  return Math.max(1, Math.ceil(chars / 4))
+}
+
+/**
+ * Atomically debit credits via the `consume_credits` RPC + append a row to
+ * `usage_logs`. Errors are swallowed (logged) — we don't want a billing
+ * failure to corrupt the user-facing stream.
+ */
+async function debitAndLog(args: {
+  ctx: Extract<ChatContext, { kind: 'authenticated' }>
+  providerId: ProviderId
+  usage: { input_tokens: number; output_tokens: number }
+}): Promise<{ credits: number; remaining: number | null }> {
+  const { ctx, providerId, usage } = args
+  const credits = creditsFor(providerId, {
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+  })
+
+  let remaining: number | null = null
+  try {
+    const supabase = await createSupabaseServer()
+    const { data } = await supabase.rpc('consume_credits', { amount: credits })
+    if (typeof data === 'number') remaining = data
+  } catch (err) {
+    console.error('[chat] consume_credits failed', err)
+  }
+
+  // Audit log via service role (bypasses RLS — usage_logs is read-own-only).
+  try {
+    const admin = createSupabaseAdmin()
+    const model = PROVIDER_DEFAULT_MODEL[providerId]
+    const costUsd = costFor(model, {
+      inputTokens: usage.input_tokens,
+      outputTokens: usage.output_tokens,
+    })
+    await admin.from('usage_logs').insert({
+      user_id: ctx.userId,
+      provider_id: providerId,
+      model,
+      input_tokens: usage.input_tokens,
+      output_tokens: usage.output_tokens,
+      cost_usd: costUsd,
+      credits_charged: credits,
+    })
+  } catch (err) {
+    console.error('[chat] usage_logs insert failed', err)
+  }
+
+  return { credits, remaining }
 }
 
 // ---------- Claude (Anthropic) ----------
